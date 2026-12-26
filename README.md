@@ -179,7 +179,7 @@ Windowstyle follows the freedesktop.org Trash specification, so its trash is sha
 - Live **filter-as-you-type** in the current folder
 - Search across the current folder and all of its subfolders
 - **Fast search** through the system's `plocate` database. Folders on tmpfs are walked directly, and `find` is used when `plocate` is missing or finds nothing. Results list folders first, then shallow levels first. Caches (`.cache`, `node_modules`, `.git`, ...) are skipped, and bulky application data (`.var`, browser profiles, ...) is skipped unless "Search app data" is on. `.config` and `.local` stay searchable. Search runs as you type.
-- **Never stops too early.** A search keeps widening until it has at least 28 results, so a short word like `kokoro` is no longer limited to the one folder with that name. It goes in this order: the current folder (`plocate`, then `find`), then deeper levels from the index, then `find` inside the folders you listed as `find_allowed_depth_path` (see Configuration). Once 28 results are found it stops, so searches stay quick.
+- **Never stops too early.** Results come from the `plocate` index at once, then a live walk of the folder adds anything the index does not have yet. The walk reads the whole tree unless there are already at least 28 results after a few seconds, and the status bar says when not every folder was checked. Several words all have to appear in the name, in any order.
 - **Wildcards.** Type `*` to stand for "anything in between". For example, `levi*mkv` finds `15.Structuralism Levi Strauss (1080p).mkv`. Without a `*`, the text simply has to appear somewhere in the name. To search for a real `*` character, type `\*`. Matching ignores upper and lower case, and `?` is treated as a normal character.
 - **Search settings are one click away.** **View → Options** opens `search_paths.conf` straight in your default text editor.
 
@@ -454,13 +454,11 @@ Open it from **View → Options**. It is created with examples the first time. O
 ```
 allowed="~/.local/bin"
 banned="/mnt/backup" --depth 3
-find_allowed_depth_path="~/Documents"
-find_allowed_depth_path="~/projects" --depth 6
 ```
 
 - **`allowed`**: always searched, even if the folder is not in the `plocate` index or is normally skipped.
 - **`banned`**: never searched (unless you search from inside it).
-- **`find_allowed_depth_path`**: folders where `find` may be used to fill up a search that the index could not bring to 28 results. It runs last and only inside these folders, so the extra work stays where you choose. Add the places where new or unindexed files tend to appear.
+- Older `find_allowed_depth_path` lines are ignored: every search now reads the folders on disk.
 
 Changes are picked up on the next search.
 
@@ -500,7 +498,7 @@ To replace an icon, place a valid PNG in that file and rename it to remove the `
 - The address bar does not auto-complete paths
 - Ctrl and mouse wheel icon zoom is not available
 - Long names in the navigation pane are clipped rather than scrolled
-- Search covers the current folder and its subfolders. It keeps widening until at least 28 results exist: the current folder via `plocate` then `find`, then deeper levels via `plocate`, then `find` inside the `find_allowed_depth_path` folders of `search_paths.conf`, then "Not found". "Build index" opens a terminal running `sudo updatedb`.
+- Search covers the current folder and its subfolders, using the `plocate` index plus a live walk, then "Not found". "Build index" opens a terminal running `sudo updatedb`; it makes first results faster but is not needed to find new files.
 
 ---
 

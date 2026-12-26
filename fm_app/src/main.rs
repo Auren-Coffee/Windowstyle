@@ -3,6 +3,7 @@
 //! search and learned behaviour live in RAM; only a tiny, hash-skipped state file and the
 //! cost-selected thumbnails are ever written, and only rarely.
 
+mod deep_search;
 mod open_with;
 mod picker;
 mod setup;
@@ -38,8 +39,8 @@ const WORKER_MESSAGES_PER_FRAME: usize = 16;
 /// Bound filesystem-event batches applied while holding the hot-tier lock per UI frame.
 const TIER_EVENT_BATCHES_PER_FRAME: usize = 16;
 const SEARCH_LIMIT: usize = 500;
-/// A search keeps widening (current folder, index below it, then `find` in the
-/// `find_allowed_depth_path` folders) until it has at least this many results.
+/// A search does not give up before it has at least this many results, unless it has read
+/// the whole folder tree.
 const SEARCH_MIN_RESULTS: usize = 28;
 /// Most folders and files listed in the Quick access history view.
 const HISTORY_LIMIT: usize = 300;
@@ -370,6 +371,8 @@ enum HyprlandPlacementEvent {
 }
 
 enum WorkerMessage {
+    /// The list of a running (or just finished) search, for the window that started it.
+    Search { window: u32, result: SearchResult },
     /// Result of a background `lsblk`/`df` scan (see `refresh_drives`).
     Drives {
         list: Vec<Drive>,
@@ -408,17 +411,27 @@ struct JobOutcome {
     status: Option<String>,
     undo: Vec<UndoAction>,
     pending_extract: Option<PendingExtract>,
-    /// `(root, entries, message)` of a finished folder search.
-    search: Option<(PathBuf, Vec<Entry>, String)>,
-    /// Search generation this job belongs to (0 = not a search).
-    search_generation: u64,
-    /// The window that started the job (`0` is the first window, child windows use their
-    /// serial). A search result is applied to that window, not to whichever one polls it.
-    window: u32,
 }
 
-/// A finished folder search, waiting for its window to apply it.
+/// The running search of a window. Dropping it (a newer search, a closed window) tells the
+/// search thread to stop.
+struct SearchJob {
+    root: PathBuf,
+    query: String,
+    finished: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for SearchJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The results of a folder search so far, waiting for its window to apply them.
 struct SearchResult {
+    /// `false` while the search is still running.
+    done: bool,
     root: PathBuf,
     entries: Vec<Entry>,
     message: String,
@@ -589,6 +602,7 @@ struct ChildWindow {
     search_generation: u64,
     current_window: u32,
     search_results: Vec<SearchResult>,
+    search_job: Option<SearchJob>,
     status: String,
     status_seen: String,
     status_seen_at: Instant,
@@ -763,6 +777,8 @@ struct AppCore {
     current_window: u32,
     /// Finished searches of this window that have not been applied yet.
     search_results: Vec<SearchResult>,
+    /// The latest search started in this window.
+    search_job: Option<SearchJob>,
     thumbnails_pending: HashSet<PathBuf>,
     thumbnails_failed: HashSet<PathBuf>,
     textures: HashMap<PathBuf, CachedTexture>,
@@ -1158,6 +1174,7 @@ impl AppCore {
             search_generation: 0,
             current_window: 0,
             search_results: Vec::new(),
+            search_job: None,
             thumbnails_pending: HashSet::new(),
             thumbnails_failed: HashSet::new(),
             textures: HashMap::new(),
@@ -2693,6 +2710,18 @@ impl AppCore {
             return;
         }
         tiers().invalidate(&self.state.location);
+        // With search results listed, keep them and just re-read each one.
+        if self.state.search_active && !self.state.search_text.trim().is_empty() {
+            let mut entries: Vec<Entry> = self
+                .state
+                .entries
+                .iter()
+                .filter_map(|entry| search_entry(&entry.path))
+                .collect();
+            attach_cached_thumbnails(&mut entries, &self.textures, self.settings.thumbnails);
+            self.state.set_entries(entries);
+            return;
+        }
         let mut entries = load_dir(&self.state.location, false);
         attach_cached_thumbnails(&mut entries, &self.textures, self.settings.thumbnails);
         self.state.set_entries(entries);
@@ -2755,28 +2784,6 @@ impl AppCore {
     /// Apply the result of a job thread on the UI thread.
     fn finish_job(&mut self, outcome: JobOutcome) {
         self.jobs_running = self.jobs_running.saturating_sub(1);
-        if let Some((root, entries, message)) = outcome.search {
-            // Results are polled by the first window, but belong to the window whose search
-            // box started them. Hand a child window its result instead of judging it
-            // against the first window's folder (which silently dropped it).
-            let result = SearchResult {
-                root,
-                entries,
-                message,
-                generation: outcome.search_generation,
-            };
-            if outcome.window == self.current_window {
-                self.apply_search_result(result);
-            } else if let Some(child) = self
-                .children
-                .iter_mut()
-                .find(|child| child.current_window == outcome.window)
-            {
-                child.search_results.push(result);
-                self.egui_ctx.request_repaint_of(child.id);
-            }
-            return;
-        }
         for action in outcome.undo {
             self.record_undo(action);
         }
@@ -2794,22 +2801,44 @@ impl AppCore {
         }
     }
 
-    /// Show a finished search in the window that is currently swapped in. Only the newest
+    /// Search messages are polled by the first window but belong to the window whose search
+    /// box started them: hand a child window its result.
+    fn route_search_result(&mut self, window: u32, result: SearchResult) {
+        if window == self.current_window {
+            self.apply_search_result(result);
+        } else if let Some(child) = self
+            .children
+            .iter_mut()
+            .find(|child| child.current_window == window)
+        {
+            child.search_results.push(result);
+            self.egui_ctx.request_repaint_of(child.id);
+        }
+    }
+
+    /// Show search results in the window that is currently swapped in. Only the newest
     /// search of that window may replace the listing, and only while the window is still on
     /// the folder that was searched.
     fn apply_search_result(&mut self, result: SearchResult) {
-        if result.generation == self.search_generation
-            && self.state.location == result.root
-            && !self.state.search_text.trim().is_empty()
+        if result.generation != self.search_generation
+            || self.state.location != result.root
+            || self.state.search_text.trim().is_empty()
         {
+            return;
+        }
+        if result.done
+            && let Some(job) = self.search_job.as_mut()
+        {
+            job.finished = true;
+        }
+        // Until something is found, leave the folder (filtered by the typed text) on screen.
+        if result.done || !result.entries.is_empty() {
             // Keep the typed text and the history; the listing becomes the ranked results.
             self.state.set_entries(result.entries);
             self.state.search_active = true;
             self.attach_current_thumbnails();
-            self.status = result.message;
-        } else if self.jobs_running == 0 && self.status.ends_with('…') {
-            self.status.clear();
         }
+        self.status = result.message;
     }
 
     fn poll_workers(&mut self, ctx: &egui::Context) {
@@ -2860,6 +2889,7 @@ impl AppCore {
                     self.apply_watch_plan();
                 }
                 WorkerMessage::Job(outcome) => self.finish_job(outcome),
+                WorkerMessage::Search { window, result } => self.route_search_result(window, result),
                 WorkerMessage::DriveOp { ok, message } => {
                     if !ok {
                         eprintln!("{message}");
@@ -3136,6 +3166,17 @@ impl AppCore {
                             from: to.clone(),
                             to: path.clone(),
                         });
+                        // A renamed search result stays in the list under its new name.
+                        if self.state.search_active
+                            && let Some(renamed) = search_entry(&to)
+                            && let Some(old) = self
+                                .state
+                                .entries_mut()
+                                .iter_mut()
+                                .find(|entry| entry.path == path)
+                        {
+                            *old = renamed;
+                        }
                         self.reload();
                     }
                     Err(error) => self.status = format!("Rename failed: {error}"),
@@ -3171,36 +3212,11 @@ impl AppCore {
         }
     }
 
-    /// Recursive, case-insensitive name search below the current folder by walking it (used on
-    /// tmpfs/ramfs, which plocate does not index).
-    /// Runs on a job thread; a newer search makes an older, still running one irrelevant.
-    fn search_current_folder(&mut self, query: &str) {
-        let needle = query.trim().to_lowercase();
-        let shown = query.trim().to_owned();
-        let root = self.state.location.clone();
-        self.search_generation = self.search_generation.wrapping_add(1);
-        let generation = self.search_generation;
-        let window = self.current_window;
-        self.status = format!("Searching for '{shown}'…");
-        let filter = SearchFilter::new(self.settings.search_app_data);
-        self.spawn_job(move || {
-            let (found, truncated) = walk_search(&root, &needle, &filter);
-            let (found, truncated) = rank_results(found, &root, &needle, truncated);
-            let message = search_message(found.len(), &shown, "walk", truncated);
-            JobOutcome {
-                origin: root.clone(),
-                search: Some((root, found, message)),
-                search_generation: generation,
-                window,
-                ..JobOutcome::default()
-            }
-        });
-    }
-
-    /// Search by file name. Folders on tmpfs/ramfs are not in the plocate database, so they
-    /// are walked directly; everywhere else only the plocate database is used (no fallback).
+    /// Search by file name below the current folder (see `deep_search`). Runs on its own
+    /// thread and reports as it goes; starting another search stops this one.
     fn search(&mut self, query: String) {
-        if query.trim().is_empty() {
+        let shown = query.trim().to_owned();
+        if shown.is_empty() {
             self.status = "Enter a search term.".into();
             return;
         }
@@ -3208,101 +3224,66 @@ impl AppCore {
             self.status = "Open a folder to search in it.".into();
             return;
         }
-        if is_ram_filesystem(&self.state.location) {
-            self.search_current_folder(&query);
-        } else {
-            self.search_plocate(&query);
-        }
-    }
-
-    /// Name search below the current folder, in hierarchical order:
-    ///   1. the current folder's own contents — `plocate` first, `find` only once the
-    ///      index has nothing there;
-    ///   2. everything further below the current folder — `plocate` first, `find` only
-    ///      once the index has nothing there either;
-    ///   3. otherwise, "not found".
-    /// Runs on a job thread; a newer search makes an older, still running one irrelevant.
-    fn search_plocate(&mut self, query: &str) {
-        let needle = query.trim().to_lowercase();
-        let shown = query.trim().to_owned();
         let root = self.state.location.clone();
+        // Enter right after the live search must not start the same search over.
+        if self
+            .search_job
+            .as_ref()
+            .is_some_and(|job| !job.finished && job.root == root && job.query == shown)
+        {
+            return;
+        }
         self.search_generation = self.search_generation.wrapping_add(1);
         let generation = self.search_generation;
         let window = self.current_window;
-        self.status = format!("Searching for '{shown}'…");
-        let filter = SearchFilter::new(self.settings.search_app_data);
-        self.spawn_job(move || {
-            // Keep widening until SEARCH_MIN_RESULTS are found; every stage merges into one
-            // de-duplicated list that is ranked once at the end.
-            let mut found: Vec<Entry> = Vec::new();
-            let mut truncated = false;
-            let mut sources: Vec<&'static str> = Vec::new();
-            let mut error: Option<String> = None;
-            // 1. Current folder, index first (cheap).
-            absorb_search(
-                &mut found,
-                &mut truncated,
-                &mut sources,
-                plocate_search(&root, &needle, &filter, true),
-                "plocate",
-            );
-            // 2. Current folder, `find` restricted to just this folder.
-            if found.len() < SEARCH_MIN_RESULTS {
-                absorb_search(
-                    &mut found,
-                    &mut truncated,
-                    &mut sources,
-                    find_search(&root, &needle, &filter, true),
-                    "find",
-                );
-            }
-            // 3. Everything further below, from the index (deeper than level one).
-            if found.len() < SEARCH_MIN_RESULTS {
-                absorb_search(
-                    &mut found,
-                    &mut truncated,
-                    &mut sources,
-                    plocate_search(&root, &needle, &filter, false),
-                    "plocate",
-                );
-            }
-            // 4. Still short: `find` inside the `find_allowed_depth_path` folders only.
-            if found.len() < SEARCH_MIN_RESULTS {
-                let wanted = SEARCH_MIN_RESULTS - found.len();
-                absorb_search(
-                    &mut found,
-                    &mut truncated,
-                    &mut sources,
-                    find_in_allowed_paths(&root, &needle, &filter, wanted),
-                    "find",
-                );
-            }
-            // 5. Nothing at all (e.g. a stale index): the old full `find` fallback.
-            if found.is_empty() {
-                match find_search(&root, &needle, &filter, false) {
-                    Ok(result) => absorb_search(
-                        &mut found,
-                        &mut truncated,
-                        &mut sources,
-                        Ok(result),
-                        "find",
-                    ),
-                    Err(message) => error = Some(message),
-                }
-            }
-            let (found, truncated) = rank_results(found, &root, &needle, truncated);
-            let message = match error {
-                Some(message) if found.is_empty() => message,
-                _ => search_message(found.len(), &shown, &sources.join(" + "), truncated),
-            };
-            JobOutcome {
-                origin: root.clone(),
-                search: Some((root, found, message)),
-                search_generation: generation,
-                window,
-                ..JobOutcome::default()
-            }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request = deep_search::Request {
+            root: root.clone(),
+            query: shown.clone(),
+            show_hidden: self.state.show_hidden,
+            filter: SearchFilter::new(self.settings.search_app_data),
+            cancel: Arc::clone(&cancel),
+        };
+        // Replacing the previous job cancels it.
+        self.search_job = Some(SearchJob {
+            root: root.clone(),
+            query: shown.clone(),
+            finished: false,
+            cancel,
         });
+        self.status = format!("Searching for '{shown}'…");
+        let sender = self.worker_messages_sender();
+        let wake = self.egui_ctx.clone();
+        let spawned = thread::Builder::new().name("fm-search".into()).spawn(move || {
+            deep_search::run(request, |update| {
+                let result = SearchResult {
+                    done: update.done,
+                    root: root.clone(),
+                    entries: update.entries,
+                    message: update.message,
+                    generation,
+                };
+                let _ = sender.send(WorkerMessage::Search { window, result });
+                wake.request_repaint();
+            });
+        });
+        if let Err(error) = spawned {
+            self.search_job = None;
+            self.status = format!("Could not start the search: {error}");
+        }
+    }
+
+    /// Stop a search nobody is waiting for: its text was cleared or the folder was left.
+    fn drop_abandoned_search(&mut self) {
+        let abandoned = self.search_job.as_ref().is_some_and(|job| {
+            job.root != self.state.location || self.state.search_text.trim().is_empty()
+        });
+        if !abandoned {
+            return;
+        }
+        if self.search_job.take().is_some_and(|job| !job.finished) && self.status.ends_with('…') {
+            self.status.clear();
+        }
     }
 
     /// Rename a drive. The new name always applies inside the file manager (stored under
@@ -4012,6 +3993,7 @@ impl AppCore {
         for result in std::mem::take(&mut self.search_results) {
             self.apply_search_result(result);
         }
+        self.drop_abandoned_search();
         // Settings are the single source of truth for the theme, so all windows agree.
         self.state.dark_mode = self.settings.dark_mode;
         self.state.nav_icon_size = self.settings.navigation_icon_size.clamp(12, 48) as f32;
@@ -4133,6 +4115,7 @@ impl AppCore {
         std::mem::swap(&mut self.search_generation, &mut w.search_generation);
         std::mem::swap(&mut self.current_window, &mut w.current_window);
         std::mem::swap(&mut self.search_results, &mut w.search_results);
+        std::mem::swap(&mut self.search_job, &mut w.search_job);
         std::mem::swap(&mut self.status, &mut w.status);
         std::mem::swap(&mut self.status_seen, &mut w.status_seen);
         std::mem::swap(&mut self.status_seen_at, &mut w.status_seen_at);
@@ -4244,6 +4227,7 @@ impl AppCore {
             search_generation: 0,
             current_window: serial,
             search_results: Vec::new(),
+            search_job: None,
             status: if start_in_quick_access {
                 String::new()
             } else {
@@ -6223,9 +6207,8 @@ const SEARCH_RULES_EXAMPLE: &str = "\
 #   - allowed always wins: it is searched even if the folder is not in the plocate index,
 #     is a built-in skipped folder (.cache, node_modules, app data ...) or is also banned.
 #   - banned folders are never searched, unless you search from inside them.
-#   - find_allowed_depth_path=\"/path\" [--depth N]: folders where `find` may be used to top
-#     up a search that plocate (the index) could not fill to 28 results. It runs last, only
-#     when needed, and only inside these folders (no --depth = the whole folder tree).
+#   - Besides the index, every search reads the folders on disk, so new files are found
+#     even before `updatedb` has seen them.
 #
 # Examples (remove the leading # to use them):
 #
@@ -6234,8 +6217,6 @@ const SEARCH_RULES_EXAMPLE: &str = "\
 # allowed=\"~/.cache/myapp\"
 # banned=\"~/Downloads/huge-dump\"
 # banned=\"/mnt/backup\" --depth 3
-# find_allowed_depth_path=\"~/Documents\"
-# find_allowed_depth_path=\"~/projects\" --depth 6
 ";
 
 fn search_rules_path() -> Option<PathBuf> {
@@ -6248,8 +6229,6 @@ fn search_rules_path() -> Option<PathBuf> {
 enum RuleKind {
     Allowed,
     Banned,
-    /// Folder where `find` may top up a search the index could not fill.
-    FindAllowed,
 }
 
 /// Parse one line; `Some((kind, rule))` for a valid rule.
@@ -6262,7 +6241,6 @@ fn parse_search_rule(line: &str) -> Option<(RuleKind, SearchRule)> {
     let kind = match key.trim().to_ascii_lowercase().as_str() {
         "allowed" => RuleKind::Allowed,
         "banned" => RuleKind::Banned,
-        "find_allowed_depth_path" => RuleKind::FindAllowed,
         _ => return None,
     };
     let rest = rest.trim_start();
@@ -6307,10 +6285,10 @@ fn parse_search_rule(line: &str) -> Option<(RuleKind, SearchRule)> {
 }
 
 /// Read `search_paths.conf` (creating it with examples the first time).
-fn load_search_rules() -> (Vec<SearchRule>, Vec<SearchRule>, Vec<SearchRule>) {
-    let (mut allowed, mut banned, mut find_allowed) = (Vec::new(), Vec::new(), Vec::new());
+fn load_search_rules() -> (Vec<SearchRule>, Vec<SearchRule>) {
+    let (mut allowed, mut banned) = (Vec::new(), Vec::new());
     let Some(file) = search_rules_path() else {
-        return (allowed, banned, find_allowed);
+        return (allowed, banned);
     };
     let text = match fs::read_to_string(&file) {
         Ok(text) => text,
@@ -6319,19 +6297,18 @@ fn load_search_rules() -> (Vec<SearchRule>, Vec<SearchRule>, Vec<SearchRule>) {
                 let _ = fs::create_dir_all(dir);
             }
             let _ = fs::write(&file, SEARCH_RULES_EXAMPLE);
-            return (allowed, banned, find_allowed);
+            return (allowed, banned);
         }
-        Err(_) => return (allowed, banned, find_allowed),
+        Err(_) => return (allowed, banned),
     };
     for line in text.lines() {
         match parse_search_rule(line) {
             Some((RuleKind::Allowed, rule)) => allowed.push(rule),
             Some((RuleKind::Banned, rule)) => banned.push(rule),
-            Some((RuleKind::FindAllowed, rule)) => find_allowed.push(rule),
             None => {}
         }
     }
-    (allowed, banned, find_allowed)
+    (allowed, banned)
 }
 
 /// Folders the search ignores: caches and clutter always, application data unless enabled.
@@ -6343,8 +6320,6 @@ struct SearchFilter {
     /// Banned folders limited by `--depth` (unlimited ones live in `skip_paths`, which also
     /// lets the walkers prune them).
     banned_depth: Vec<SearchRule>,
-    /// `find_allowed_depth_path` folders: the only places `find` tops up a short result list.
-    find_allowed: Vec<SearchRule>,
 }
 
 impl SearchFilter {
@@ -6356,7 +6331,7 @@ impl SearchFilter {
                 skip_paths.extend(SEARCH_SKIP_APP_DATA.iter().map(|p| home.join(p)));
             }
         }
-        let (allowed, banned, find_allowed) = load_search_rules();
+        let (allowed, banned) = load_search_rules();
         let mut banned_depth = Vec::new();
         for rule in banned {
             if rule.depth.is_none() {
@@ -6369,7 +6344,6 @@ impl SearchFilter {
             skip_paths,
             allowed,
             banned_depth,
-            find_allowed,
         }
     }
 
@@ -6483,350 +6457,6 @@ fn walk_allowed(base: &Path, levels: Option<u32>, needle: &str, found: &mut Vec<
             }
         }
     }
-}
-
-/// Add `extra` entries whose path is not in `found` yet.
-fn merge_unique(found: &mut Vec<Entry>, extra: Vec<Entry>) {
-    if extra.is_empty() {
-        return;
-    }
-    let have: std::collections::HashSet<PathBuf> = found.iter().map(|e| e.path.clone()).collect();
-    found.extend(extra.into_iter().filter(|e| !have.contains(&e.path)));
-}
-
-/// Escape `*?[]\` so a name is matched literally by `find -iname/-path`.
-fn glob_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// Folders before files, then fewer levels below `root` first, then names that start with
-/// the search text, then alphabetical; cut to `SEARCH_LIMIT`.
-fn rank_results(
-    mut found: Vec<Entry>,
-    root: &Path,
-    needle: &str,
-    raw_truncated: bool,
-) -> (Vec<Entry>, bool) {
-    let base = root.components().count();
-    let first = egui_explorer::NamePattern::parse(needle).first().to_owned();
-    found.sort_by_cached_key(|e| {
-        (
-            !e.is_dir(),
-            e.path.components().count().saturating_sub(base),
-            !e.name_lc.starts_with(first.as_str()),
-            e.name_lc.clone(),
-        )
-    });
-    let truncated = raw_truncated || found.len() > SEARCH_LIMIT;
-    found.truncate(SEARCH_LIMIT);
-    (found, truncated)
-}
-
-fn search_message(count: usize, shown: &str, source: &str, truncated: bool) -> String {
-    if count == 0 {
-        return format!("Not found: nothing matches '{shown}' here.");
-    }
-    format!(
-        "Found {count} result(s) for '{shown}' in this folder and its subfolders ({source}){}.",
-        if truncated {
-            format!(" (limit {SEARCH_LIMIT})")
-        } else {
-            String::new()
-        }
-    )
-}
-
-/// Read NUL- or newline-separated paths from `child`, keeping existing ones below `root`
-/// that are not in an ignored folder. Returns the entries, whether `RAW_SEARCH_LIMIT` cut
-/// the list, and whatever the process printed on stderr.
-fn collect_paths(
-    mut child: std::process::Child,
-    root: &Path,
-    separator: u8,
-    filter: &SearchFilter,
-    immediate_only: bool,
-    matcher: Option<&egui_explorer::NamePattern>,
-) -> (Vec<Entry>, bool, String) {
-    use std::io::{BufRead, BufReader};
-    use std::os::unix::ffi::OsStrExt;
-    let mut found: Vec<Entry> = Vec::new();
-    let mut truncated = false;
-    if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).split(separator).map_while(Result::ok) {
-            let path = PathBuf::from(std::ffi::OsStr::from_bytes(&line));
-            if path == root || !path.starts_with(root) || filter.skips(&path, root) {
-                continue;
-            }
-            if let Some(matcher) = matcher {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                if !matcher.matches(&name) {
-                    continue;
-                }
-            }
-            // Level-one search: only entries directly inside `root`, not any deeper.
-            if immediate_only && path.parent() != Some(root) {
-                continue;
-            }
-            if let Some(entry) = search_entry(&path) {
-                found.push(entry);
-                if found.len() >= RAW_SEARCH_LIMIT {
-                    truncated = true;
-                    let _ = child.kill();
-                    break;
-                }
-            }
-        }
-    }
-    let mut stderr = String::new();
-    if !truncated {
-        if let Some(mut err) = child.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
-        }
-    }
-    let _ = child.wait();
-    (found, truncated, stderr.trim().to_owned())
-}
-
-/// Query the plocate database for names containing `needle` below `root`. An error means
-/// plocate could not answer (missing program or database). `immediate_only` restricts the
-/// results to entries directly inside `root` (level one of the search hierarchy); otherwise
-/// every matching entry anywhere below `root` is returned (level two).
-fn plocate_search(
-    root: &Path,
-    needle: &str,
-    filter: &SearchFilter,
-    immediate_only: bool,
-) -> Result<(Vec<Entry>, bool), String> {
-    use std::process::Stdio;
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let pattern = egui_explorer::NamePattern::parse(needle);
-    // The index is asked for the longest literal piece; `collect_paths` then applies the
-    // full pattern (wildcards included) to each name.
-    let Some(term) = pattern.index_term() else {
-        return Ok((Vec::new(), false));
-    };
-    let child = Proc::new("plocate")
-        .args(["-i", "-b", "-e", "--"])
-        .arg(term)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("Could not run plocate: {error}"))?;
-    let (mut found, truncated, stderr) =
-        collect_paths(child, &root, b'\n', filter, immediate_only, Some(&pattern));
-    // Allowed folders are read directly (they may be missing from the index).
-    merge_unique(&mut found, filter.allowed_entries(&root, needle, immediate_only));
-    if found.is_empty() && !stderr.is_empty() {
-        return Err(stderr);
-    }
-    Ok(rank_results(found, &root, needle, truncated))
-}
-
-/// Name search with `find` (files and folders, case-insensitive).
-///
-/// When `immediate_only` is set (level one of the search hierarchy) this looks only at
-/// `root`'s own direct children, which is the fallback used for the current folder once the
-/// index has nothing there. Otherwise (level two) it searches everything below `root`,
-/// starting shallow and only going deeper while there are few results, so shallow matches
-/// win.
-/// The `find` command for names matching `pattern` below `base` (ignored folders are listed
-/// when their own name matches but not entered). `depth` is `-maxdepth`.
-fn find_command(
-    base: &Path,
-    pattern: &str,
-    conditions: &[(&str, String)],
-    depth: Option<u32>,
-) -> Proc {
-    let mut command = Proc::new("find");
-    command.arg(base);
-    if let Some(depth) = depth {
-        command.arg("-maxdepth").arg(depth.to_string());
-    }
-    command.args(["-mindepth", "1", "(", "-type", "d", "("]);
-    for (i, (flag, value)) in conditions.iter().enumerate() {
-        if i > 0 {
-            command.arg("-o");
-        }
-        command.arg(flag).arg(value);
-    }
-    command.args(["(", "(", "-iname"]).arg(pattern);
-    command.args([")", "-print0", "-o", "-true", ")", "-prune", ")", "-o", "-iname"]);
-    command.arg(pattern).arg("-print0");
-    command
-}
-
-/// Top-up search: `find` inside the `find_allowed_depth_path` folders that overlap `root`
-/// (depth-limited when the rule has `--depth`), stopping once `wanted` results exist.
-fn find_in_allowed_paths(
-    root: &Path,
-    needle: &str,
-    filter: &SearchFilter,
-    wanted: usize,
-) -> Result<(Vec<Entry>, bool), String> {
-    use std::process::Stdio;
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let pattern = egui_explorer::NamePattern::parse(needle).glob();
-    let mut conditions: Vec<(&str, String)> = SEARCH_SKIP_NAMES
-        .iter()
-        .map(|name| ("-name", (*name).to_owned()))
-        .collect();
-    for path in filter.active_paths(&root) {
-        conditions.push(("-path", glob_escape(&path.to_string_lossy())));
-    }
-    let mut found: Vec<Entry> = Vec::new();
-    let mut truncated = false;
-    for rule in &filter.find_allowed {
-        let (base, depth) = if root.starts_with(&rule.path) {
-            // Searching inside the allowed folder: only its remaining depth applies.
-            let used = rule.level_of(&root).unwrap_or(0) as u32;
-            (root.clone(), rule.depth.map(|n| n.saturating_sub(used)))
-        } else if rule.path.starts_with(&root) {
-            (rule.path.clone(), rule.depth)
-        } else {
-            continue;
-        };
-        if depth == Some(0) {
-            continue;
-        }
-        let child = find_command(&base, &pattern, &conditions, depth)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| format!("Could not run find: {error}"))?;
-        let (entries, cut, _) = collect_paths(child, &root, 0, filter, false, None);
-        truncated |= cut;
-        merge_unique(&mut found, entries);
-        if found.len() >= wanted {
-            break;
-        }
-    }
-    Ok((found, truncated))
-}
-
-/// Merge one search stage into the running result list.
-fn absorb_search(
-    found: &mut Vec<Entry>,
-    truncated: &mut bool,
-    sources: &mut Vec<&'static str>,
-    result: Result<(Vec<Entry>, bool), String>,
-    source: &'static str,
-) {
-    let Ok((entries, cut)) = result else {
-        return;
-    };
-    if entries.is_empty() {
-        return;
-    }
-    *truncated |= cut;
-    merge_unique(found, entries);
-    if !sources.contains(&source) {
-        sources.push(source);
-    }
-}
-
-fn find_search(
-    root: &Path,
-    needle: &str,
-    filter: &SearchFilter,
-    immediate_only: bool,
-) -> Result<(Vec<Entry>, bool), String> {
-    use std::process::Stdio;
-    let pattern = egui_explorer::NamePattern::parse(needle).glob();
-    let mut conditions: Vec<(&str, String)> = SEARCH_SKIP_NAMES
-        .iter()
-        .map(|name| ("-name", (*name).to_owned()))
-        .collect();
-    for path in filter.active_paths(root) {
-        conditions.push(("-path", glob_escape(&path.to_string_lossy())));
-    }
-    let depths: &[Option<u32>] = if immediate_only {
-        &[Some(1u32)]
-    } else {
-        &[Some(3u32), Some(6), Some(12), None]
-    };
-    let mut last = (Vec::new(), false);
-    let allowed_found = filter.allowed_entries(root, needle, immediate_only);
-    for &depth in depths {
-        let mut command = find_command(root, &pattern, &conditions, depth);
-        let child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| format!("Could not run find: {error}"))?;
-        let (mut found, truncated, _) = collect_paths(child, root, 0, filter, immediate_only, None);
-        merge_unique(&mut found, allowed_found.clone());
-        let enough = found.len() >= 100 || truncated;
-        last = rank_results(found, root, needle, truncated);
-        if enough || depth.is_none() {
-            break;
-        }
-    }
-    Ok(last)
-}
-
-fn walk_search(root: &Path, needle: &str, filter: &SearchFilter) -> (Vec<Entry>, bool) {
-    let pattern = egui_explorer::NamePattern::parse(needle);
-    let mut found: Vec<Entry> = Vec::new();
-    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
-    let mut truncated = false;
-    'walk: while let Some(dir) = stack.pop() {
-        let Ok(read) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for item in read.flatten() {
-            let path = item.path();
-            let Ok(file_type) = item.file_type() else {
-                continue;
-            };
-            let is_dir = file_type.is_dir();
-            // A link to a folder is listed (and opens) as a folder, but is never walked
-            // into, so link loops still cannot occur.
-            let shown_as_dir = is_dir || (file_type.is_symlink() && path.is_dir());
-            let name = item.file_name().to_string_lossy().to_lowercase();
-            if pattern.matches(&name) && !filter.skips(&path, root) {
-                let mut e = Entry::new(
-                    &path,
-                    if shown_as_dir {
-                        EntryKind::Folder
-                    } else {
-                        EntryKind::File
-                    },
-                );
-                if let Ok(metadata) = item.metadata() {
-                    if !shown_as_dir {
-                        e.size = metadata.len();
-                    }
-                    e.modified = metadata.modified().ok();
-                }
-                if !shown_as_dir {
-                    e.type_name = fm_mime::guess(&path).type_name;
-                }
-                found.push(e);
-                if found.len() >= RAW_SEARCH_LIMIT {
-                    truncated = true;
-                    break 'walk;
-                }
-            }
-            // `file_type()` does not follow symlinks, so link loops cannot occur.
-            if is_dir && !filter.prunes(&path, root) {
-                stack.push(path);
-            }
-        }
-    }
-    if !truncated {
-        merge_unique(&mut found, filter.allowed_entries(root, needle, false));
-    }
-    (found, truncated)
 }
 
 fn tool_exists(name: &str) -> bool {

@@ -684,19 +684,30 @@ pub struct Column {
     pub visible: bool,
 }
 
-/// A name search pattern: plain text matches as a substring; `*` is a wildcard (`levi*mkv`
-/// finds names containing "levi" and, later in the name, "mkv"); `\*` is a literal `*`.
+/// A name search pattern. Space-separated words must **all** appear in the name, in any
+/// order (`report 2024` finds `2024 annual report.pdf`). Inside a word `*` is a wildcard
+/// (`levi*mkv`), and `\\*` is a literal asterisk. Matching ignores case.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NamePattern {
-    /// Lower-cased literal pieces that must appear in this order.
-    pieces: Vec<String>,
+    /// One entry per word: its lower-cased literal pieces, which must appear in this order.
+    words: Vec<Vec<String>>,
 }
 
 impl NamePattern {
     pub fn parse(text: &str) -> Self {
+        let words = text
+            .to_lowercase()
+            .split_whitespace()
+            .map(Self::pieces)
+            .filter(|pieces| !pieces.is_empty())
+            .collect();
+        Self { words }
+    }
+
+    fn pieces(word: &str) -> Vec<String> {
         let mut pieces = Vec::new();
         let mut cur = String::new();
-        let mut chars = text.to_lowercase().chars().collect::<Vec<_>>().into_iter().peekable();
+        let mut chars = word.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
                 '\\' if chars.peek() == Some(&'*') => {
@@ -714,50 +725,42 @@ impl NamePattern {
         if !cur.is_empty() {
             pieces.push(cur);
         }
-        Self { pieces }
+        pieces
     }
 
-    /// `name_lc` (already lower-case) contains every piece, in order.
+    /// `name_lc` (already lower-case) contains every word.
     pub fn matches(&self, name_lc: &str) -> bool {
-        let mut rest = name_lc;
-        for piece in &self.pieces {
-            match rest.find(piece.as_str()) {
-                Some(at) => rest = &rest[at + piece.len()..],
-                None => return false,
-            }
-        }
-        true
+        self.words.iter().all(|pieces| {
+            let mut rest = name_lc;
+            pieces.iter().all(|piece| match rest.find(piece.as_str()) {
+                Some(at) => {
+                    rest = &rest[at + piece.len()..];
+                    true
+                }
+                None => false,
+            })
+        })
     }
 
-    /// The text the name should start with to rank first (the first literal piece).
+    /// The text the name should start with to rank high (the first literal piece).
     pub fn first(&self) -> &str {
-        self.pieces.first().map(String::as_str).unwrap_or("")
+        self.words
+            .first()
+            .and_then(|pieces| pieces.first())
+            .map(String::as_str)
+            .unwrap_or("")
     }
 
     /// The longest literal run free of glob characters: a good, index-friendly substring
     /// to hand to `plocate`, whose results are then checked with `matches`.
     pub fn index_term(&self) -> Option<String> {
-        self.pieces
+        self.words
             .iter()
+            .flatten()
             .flat_map(|p| p.split(['*', '?', '[', ']', '\\']))
             .max_by_key(|s| s.chars().count())
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-    }
-
-    /// A `find -iname` glob: `*piece*piece*`, with glob characters in the pieces escaped.
-    pub fn glob(&self) -> String {
-        let mut out = String::from("*");
-        for piece in &self.pieces {
-            for c in piece.chars() {
-                if matches!(c, '*' | '?' | '[' | ']' | '\\') {
-                    out.push('\\');
-                }
-                out.push(c);
-            }
-            out.push('*');
-        }
-        out
     }
 }
 
@@ -1335,13 +1338,16 @@ impl ExplorerState {
     }
 
     fn compute_order_all(&self) -> Vec<usize> {
-        let needle = self.search_text.to_lowercase();
+        // Trimmed like the deep search does it: a trailing space must not hide every result.
+        let needle = self.search_text.trim();
+        // Asking for a dot-name means asking for hidden items.
+        let wants_hidden = needle.starts_with('.');
         let pattern = NamePattern::parse(&self.search_text);
         let mut indices: Vec<usize> = self
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| self.show_hidden || !e.hidden)
+            .filter(|(_, e)| self.show_hidden || wants_hidden || !e.hidden)
             .filter(|(_, e)| match self.scope {
                 ListScope::All => true,
                 ListScope::FoldersOnly => e.is_dir(),

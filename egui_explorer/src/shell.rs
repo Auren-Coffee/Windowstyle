@@ -1912,7 +1912,9 @@ fn search_box(ui: &mut Ui, state: &mut ExplorerState, rect: Rect) {
         if now - since >= 0.3 {
             ctx.data_mut(|d| d.remove::<f64>(pending_id));
             let t = state.search_text.trim().to_owned();
-            if t.chars().count() >= 2 {
+            // One letter is too broad to start a search, but while results are on screen
+            // they must follow the text back down to it.
+            if t.chars().count() >= 2 || (state.search_active && !t.is_empty()) {
                 state.emit(Event::Search(t));
             }
         } else {
