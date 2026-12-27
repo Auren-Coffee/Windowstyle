@@ -289,7 +289,7 @@ Copy and run:
 ```bash
 set -e
 
-REPO="https://github.com/shlok2721-web/Windowstyle.git"
+REPO="https://github.com/Auren-Coffee/Windowstyle.git"
 BUILD_DIR="$(mktemp -d)"
 BIN_DIR="$HOME/.local/bin"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -508,7 +508,7 @@ Windowstyle is an independent, community-developed file manager for Linux. It is
 
 The project aims to provide a familiar file-management experience for users transitioning from Windows to Linux. Certain interface elements or visual assets may resemble those found in other operating systems.
 
-If you are a rights holder or an authorized representative and believe that any icon, image, visual asset, or other material distributed with Windowstyle infringes your intellectual property rights, please contact the repository owner through [GitHub Issues](https://github.com/shlok2721-web/Windowstyle/issues).
+If you are a rights holder or an authorized representative and believe that any icon, image, visual asset, or other material distributed with Windowstyle infringes your intellectual property rights, please contact the repository owner through [GitHub Issues](https://github.com/Auren-Coffee/Windowstyle/issues).
 
 I take intellectual property concerns seriously and will review legitimate reports promptly. Where appropriate, disputed material will be removed or replaced to address the concern.
 
