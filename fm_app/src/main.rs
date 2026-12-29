@@ -3,6 +3,7 @@
 //! search and learned behaviour live in RAM; only a tiny, hash-skipped state file and the
 //! cost-selected thumbnails are ever written, and only rarely.
 
+mod dialog_parent;
 mod deep_search;
 mod open_with;
 mod picker;
@@ -491,7 +492,12 @@ fn main() -> eframe::Result {
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size(size)
         .with_min_inner_size([640.0, 420.0])
-        .with_app_id("windowstyle-file-manager")
+        // Dialogs get their own class so window rules can target them alone.
+        .with_app_id(if is_picker {
+            "windowstyle-picker"
+        } else {
+            "windowstyle-file-manager"
+        })
         .with_title("File Manager");
     let options = eframe::NativeOptions {
         viewport,
@@ -510,6 +516,13 @@ fn main() -> eframe::Result {
         "File Manager",
         options,
         Box::new(move |cc| {
+            if is_picker
+                && let Some(parent) = std::env::args().find_map(|a| {
+                    a.strip_prefix("--parent-window=").map(str::to_owned)
+                })
+            {
+                dialog_parent::attach(&parent, cc);
+            }
             Ok(Box::new(App::new(
                 frameless,
                 &cc.egui_ctx,
@@ -4047,7 +4060,8 @@ impl AppCore {
         // Escape cancels a dialog, unless a text field or a confirmation is using it.
         if self.picker.is_some()
             && !was_busy
-            && !ctx.egui_wants_keyboard_input()
+            && (!ctx.egui_wants_keyboard_input()
+                || self.picker.as_ref().is_some_and(|p| p.name_focused))
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && self.pending_delete.is_none()
             && self.dest_dialog.is_none()
@@ -4056,7 +4070,9 @@ impl AppCore {
             picker_action = picker::Action::Cancel;
         }
         if self.picker.is_some() {
-            let busy = ctx.egui_wants_keyboard_input()
+            let typing_elsewhere = ctx.egui_wants_keyboard_input()
+                && !self.picker.as_ref().is_some_and(|p| p.name_focused);
+            let busy = typing_elsewhere
                 || egui::Popup::is_any_open(ctx)
                 || self.state.renaming.is_some()
                 || dialogs::modal_open(ctx);

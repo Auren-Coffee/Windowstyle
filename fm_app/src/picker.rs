@@ -40,6 +40,10 @@ pub struct Picker {
     filter: usize,
     /// The single selected file last copied into the name field.
     last_selected: Option<PathBuf>,
+    /// The save dialog starts with the cursor in the name field, so Enter saves (as in GTK).
+    focus_given: bool,
+    /// Escape in the name field closes the dialog, unlike in other text boxes.
+    pub name_focused: bool,
     /// Where the name field's text was picked from. A search result lives below the open
     /// folder, so joining its name to that folder would point somewhere else.
     picked: Option<PathBuf>,
@@ -108,6 +112,8 @@ impl Picker {
             filters,
             filter,
             last_selected: None,
+            focus_given: false,
+            name_focused: false,
             picked: None,
             confirm_replace: None,
             message: String::new(),
@@ -180,6 +186,11 @@ impl Picker {
                         width,
                         0.0,
                     );
+                    if self.mode == PickerMode::Save && !self.focus_given {
+                        field.request_focus();
+                        self.focus_given = true;
+                    }
+                    self.name_focused = field.has_focus();
                     if field.changed() {
                         self.picked = None;
                         self.confirm_replace = None;

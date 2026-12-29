@@ -9,6 +9,12 @@ name = "file-manager"
 path = "src/main.rs"
 
 [dependencies]
+raw-window-handle = "0.6.2"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland"] }
+x11rb = "0.13"
 egui = "0.37.0"
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control", "image-data"] }
 dirs = "7.0.0"

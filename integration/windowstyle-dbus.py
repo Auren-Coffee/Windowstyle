@@ -91,13 +91,15 @@ def decode_path(value):
     return os.fsdecode(bytes(value).rstrip(b"\0"))
 
 
-def picker_args(method, title, options):
+def picker_args(method, title, options, parent=""):
     mode = "open"
     if method == "SaveFile":
         mode = "save"
     elif method == "SaveFiles" or options.get("directory"):
         mode = "folder"
     args = [f"--picker={mode}"]
+    if parent:
+        args.append(f"--parent-window={parent}")
     if title:
         args.append(f"--title={title}")
     if options.get("accept_label"):
@@ -128,24 +130,36 @@ def picker_args(method, title, options):
 
 
 def chooser_call(conn, _sender, _path, _iface, method, params, invocation):
-    handle, _app_id, _parent, title, options = params.unpack()
+    handle, _app_id, parent, title, options = params.unpack()
     state = {"cancelled": False, "registration": 0}
+    print(f"windowstyle-dbus: {method} {handle}", flush=True)
 
     def reply(code, uris=()):
         results = {}
         if code == 0:
             results["uris"] = GLib.Variant("as", list(uris))
+            # The GTK backend returns these too.
+            results["writable"] = GLib.Variant("b", True)
+            filters = options.get("filters", [])
+            if len(filters) == 1:
+                results["current_filter"] = GLib.Variant("(sa(us))", filters[0])
+            if options.get("choices"):
+                # The picker shows no extra choices, so answer with their defaults.
+                results["choices"] = GLib.Variant("a(ss)", [
+                    (ident, selected or (items[0][0] if items else "false"))
+                    for ident, _label, items, selected in options["choices"]])
         if state["registration"]:
             conn.unregister_object(state["registration"])
             state["registration"] = 0
         invocation.return_value(GLib.Variant("(ua{sv})", (code, results)))
+        print(f"windowstyle-dbus: replied {code} to {handle}", flush=True)
 
     # The result goes to a file, not a pipe: a pipe only ends once every process holding
     # it has exited, and until then the caller would believe the dialog is still open.
     try:
         output = tempfile.TemporaryFile()
         process = subprocess.Popen(
-            [BINARY, *picker_args(method, title, options)],
+            [BINARY, *picker_args(method, title, options, parent)],
             stdin=subprocess.DEVNULL, stdout=output)
     except (OSError, ValueError) as error:
         print(f"windowstyle-dbus: {error}", flush=True)
@@ -173,6 +187,7 @@ def chooser_call(conn, _sender, _path, _iface, method, params, invocation):
 
     def finished(_pid, wait_status):
         process.returncode = os.waitstatus_to_exitcode(wait_status)
+        print(f"windowstyle-dbus: picker exited {process.returncode}", flush=True)
         # The caller must always get an answer, or it stays stuck on "dialog open".
         try:
             code, uris = result(process.returncode)
