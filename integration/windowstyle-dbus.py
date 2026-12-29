@@ -9,6 +9,7 @@ Needs PyGObject (python3-gi / python-gobject). Started on demand by D-Bus activa
 import os
 import subprocess
 import sys
+import tempfile
 
 from gi.repository import Gio, GLib
 
@@ -139,45 +140,57 @@ def chooser_call(conn, _sender, _path, _iface, method, params, invocation):
             state["registration"] = 0
         invocation.return_value(GLib.Variant("(ua{sv})", (code, results)))
 
+    # The result goes to a file, not a pipe: a pipe only ends once every process holding
+    # it has exited, and until then the caller would believe the dialog is still open.
     try:
-        process = Gio.Subprocess.new(
+        output = tempfile.TemporaryFile()
+        process = subprocess.Popen(
             [BINARY, *picker_args(method, title, options)],
-            Gio.SubprocessFlags.STDOUT_PIPE)
-    except GLib.Error as error:
-        print(f"windowstyle-dbus: {error.message}", flush=True)
+            stdin=subprocess.DEVNULL, stdout=output)
+    except (OSError, ValueError) as error:
+        print(f"windowstyle-dbus: {error}", flush=True)
         reply(2)
         return
 
     def request_call(_c, _s, _p, _i, _m, _params, request_invocation):
         state["cancelled"] = True
-        process.force_exit()
+        process.kill()
         request_invocation.return_value(None)
 
-    state["registration"] = conn.register_object(
-        handle, NODE.lookup_interface("org.freedesktop.impl.portal.Request"),
-        request_call, None, None)
-
-    def finished(proc, result):
-        try:
-            _ok, out, _err = proc.communicate_finish(result)
-        except GLib.Error:
-            reply(2)
-            return
-        data = out.get_data() if out else b""
-        paths = [os.fsdecode(p) for p in data.split(b"\0") if p]
-        status = proc.get_exit_status() if proc.get_if_exited() else -1
+    def result(status):
+        output.seek(0)
+        paths = [os.fsdecode(p) for p in output.read().split(b"\0") if p]
         if state["cancelled"] or status == 1:
-            reply(1)
-        elif status != 0 or not paths:
-            reply(2)
-        else:
-            if method == "SaveFiles":
-                folder = paths[0]
-                paths = [free_name(os.path.join(folder, os.path.basename(decode_path(f))))
-                         for f in options.get("files", [])]
-            reply(0, [Gio.File.new_for_path(p).get_uri() for p in paths])
+            return 1, []
+        # A complete result counts even if the picker failed while shutting down.
+        if not paths:
+            return 2, []
+        if method == "SaveFiles":
+            folder = paths[0]
+            paths = [free_name(os.path.join(folder, os.path.basename(decode_path(f))))
+                     for f in options.get("files", [])]
+        return 0, [Gio.File.new_for_path(p).get_uri() for p in paths]
 
-    process.communicate_async(None, None, finished)
+    def finished(_pid, wait_status):
+        process.returncode = os.waitstatus_to_exitcode(wait_status)
+        # The caller must always get an answer, or it stays stuck on "dialog open".
+        try:
+            code, uris = result(process.returncode)
+        except Exception as error:
+            print(f"windowstyle-dbus: {error}", flush=True)
+            code, uris = 2, []
+        finally:
+            output.close()
+        reply(code, uris)
+
+    GLib.child_watch_add(GLib.PRIORITY_DEFAULT, process.pid, finished)
+
+    try:
+        state["registration"] = conn.register_object(
+            handle, NODE.lookup_interface("org.freedesktop.impl.portal.Request"),
+            request_call, None, None)
+    except GLib.Error as error:
+        print(f"windowstyle-dbus: {error.message}", flush=True)
 
 
 def free_name(path):

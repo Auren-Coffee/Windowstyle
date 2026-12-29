@@ -4017,17 +4017,21 @@ impl AppCore {
                 self.status = "The displayed directory was removed or became unavailable.".into();
             }
         }
+        // Escape also removes text focus and closes menus, so by the end of this frame
+        // nothing looks busy. Remember what was open when the frame began.
+        let busy_id = egui::Id::new(("fm_picker_busy", ctx.viewport_id()));
+        let was_busy = ctx.data(|d| d.get_temp::<bool>(busy_id)).unwrap_or(false);
         let mut picker_action = picker::Action::None;
         if let Some(picker) = self.picker.as_mut() {
             picker.apply_filter(&mut self.state);
-            picker_action = picker.bar(ui, &mut self.state);
+            picker_action = picker.bar(ui, &mut self.state, &self.status);
         }
         let events = self.explorer.show(ui, &mut self.state);
         self.bridge_text_copy(ctx);
         for event in events {
             match event {
                 // In a dialog, activating a file chooses it instead of launching it.
-                Event::Open(path) if self.picker.is_some() && path.is_file() => {
+                Event::Open(path) if self.picker.is_some() && path.exists() && !path.is_dir() => {
                     if let Some(picker) = self.picker.as_mut() {
                         picker_action = picker.activate(&path, &self.state);
                     }
@@ -4042,6 +4046,7 @@ impl AppCore {
         }
         // Escape cancels a dialog, unless a text field or a confirmation is using it.
         if self.picker.is_some()
+            && !was_busy
             && !ctx.egui_wants_keyboard_input()
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && self.pending_delete.is_none()
@@ -4050,8 +4055,19 @@ impl AppCore {
         {
             picker_action = picker::Action::Cancel;
         }
+        if self.picker.is_some() {
+            let busy = ctx.egui_wants_keyboard_input()
+                || egui::Popup::is_any_open(ctx)
+                || self.state.renaming.is_some()
+                || dialogs::modal_open(ctx);
+            ctx.data_mut(|d| d.insert_temp(busy_id, busy));
+        }
         match picker_action {
             picker::Action::None => {}
+            // Search results were already cut down by the old filter: search again.
+            picker::Action::Reload if self.state.search_active => {
+                self.search(self.state.search_text.clone())
+            }
             picker::Action::Reload => self.reload(),
             picker::Action::Navigate(path) => self.navigate(path),
             picker::Action::NewFolder => self.handle(

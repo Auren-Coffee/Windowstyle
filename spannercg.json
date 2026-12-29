@@ -1,0 +1,9 @@
+{
+  "repoId": "Auren-Coffee/Windowstyle",
+  "exclude": [
+    "vendor/**",
+    "codegraph/**",
+    "target/**",
+    "**/tests/**"
+  ]
+}

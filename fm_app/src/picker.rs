@@ -40,6 +40,9 @@ pub struct Picker {
     filter: usize,
     /// The single selected file last copied into the name field.
     last_selected: Option<PathBuf>,
+    /// Where the name field's text was picked from. A search result lives below the open
+    /// folder, so joining its name to that folder would point somewhere else.
+    picked: Option<PathBuf>,
     /// An existing file the user was asked about; a second Save replaces it.
     confirm_replace: Option<PathBuf>,
     message: String,
@@ -105,6 +108,7 @@ impl Picker {
             filters,
             filter,
             last_selected: None,
+            picked: None,
             confirm_replace: None,
             message: String::new(),
         })
@@ -151,7 +155,12 @@ impl Picker {
     }
 
     /// Draw the bottom bar. Call before the explorer so it gets the outermost panel.
-    pub fn bar(&mut self, ui: &mut egui::Ui, state: &mut ExplorerState) -> Action {
+    pub fn bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut ExplorerState,
+        status: &str,
+    ) -> Action {
         self.follow_selection(state);
         let mut action = Action::None;
         egui::Panel::bottom(egui::Id::new("fm_picker_bar")).show(ui, |ui| {
@@ -172,6 +181,7 @@ impl Picker {
                         0.0,
                     );
                     if field.changed() {
+                        self.picked = None;
                         self.confirm_replace = None;
                         self.message.clear();
                     }
@@ -221,7 +231,14 @@ impl Picker {
                     if ui.button("Cancel").clicked() {
                         action = Action::Cancel;
                     }
-                    ui.label(self.message.as_str());
+                    // The explorer's status bar is hidden in a dialog, so errors from
+                    // "New folder", rename and the like are shown here.
+                    let note = if self.message.is_empty() {
+                        status
+                    } else {
+                        self.message.as_str()
+                    };
+                    ui.add(egui::Label::new(note).truncate());
                 });
             });
             ui.add_space(8.0);
@@ -237,8 +254,9 @@ impl Picker {
         };
         let path = single.as_ref().map(|(path, _)| path.clone());
         if path != self.last_selected {
-            if let Some((_, name)) = single {
+            if let Some((path, name)) = single {
                 self.name = name;
+                self.picked = Some(path);
                 self.confirm_replace = None;
                 self.message.clear();
             }
@@ -261,6 +279,7 @@ impl Picker {
             Mode::Save => {
                 if let Some(name) = path.file_name() {
                     self.name = name.to_string_lossy().into_owned();
+                    self.picked = Some(path.to_path_buf());
                 }
                 self.save_to(path.to_path_buf())
             }
@@ -298,10 +317,10 @@ impl Picker {
                 if self.name.is_empty() {
                     return self.fail("Choose a file.");
                 }
-                let path = state.location.join(&self.name);
+                let path = state.location.join(expand_home(&self.name));
                 if path.is_dir() {
                     self.name.clear();
-                    Action::Navigate(path)
+                    Action::Navigate(tidy(path))
                 } else if path.is_file() {
                     Action::Accept(vec![path])
                 } else {
@@ -317,14 +336,29 @@ impl Picker {
                     }
                     return self.fail("Type a file name.");
                 }
-                let typed = Path::new(&self.name);
+                // The field still shows a picked file: save over that very file. This
+                // covers search results and names that are not valid UTF-8.
+                if let Some(picked) = self.picked.clone()
+                    && picked
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy() == self.name)
+                    && (state.search_active || picked.parent() == Some(state.location.as_path()))
+                    && !picked.is_dir()
+                {
+                    return self.save_to(picked);
+                }
+                let typed = expand_home(&self.name);
                 if !typed.is_absolute() && !state.location.is_dir() {
                     return self.fail("Open a folder to save into.");
                 }
                 let path = state.location.join(typed);
                 if path.is_dir() {
                     self.name.clear();
-                    return Action::Navigate(path);
+                    return Action::Navigate(tidy(path));
+                }
+                // "name/" asks for a folder; do not silently save a file instead.
+                if self.name.ends_with('/') {
+                    return self.fail("That folder does not exist.");
                 }
                 if !path.parent().is_some_and(Path::is_dir) {
                     return self.fail("That folder does not exist.");
@@ -335,7 +369,8 @@ impl Picker {
     }
 
     fn save_to(&mut self, path: PathBuf) -> Action {
-        if path.exists() && self.confirm_replace.as_ref() != Some(&path) {
+        // A dangling link also counts: writing to it would create its target elsewhere.
+        if path.symlink_metadata().is_ok() && self.confirm_replace.as_ref() != Some(&path) {
             self.message = format!(
                 "The file already exists. Press {} again to replace it.",
                 self.accept_label
@@ -352,6 +387,31 @@ impl Picker {
     }
 }
 
+/// `~` and `~/...` as typed into the name field.
+fn expand_home(text: &str) -> PathBuf {
+    if let Some(home) = dirs::home_dir() {
+        if text == "~" {
+            return home;
+        }
+        if let Some(rest) = text.strip_prefix("~/") {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(text)
+}
+
+/// Resolve `..` before showing a folder, so the address bar stays readable.
+fn tidy(path: PathBuf) -> PathBuf {
+    if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        std::fs::canonicalize(&path).unwrap_or(path)
+    } else {
+        path
+    }
+}
+
 /// Write the result for the caller.
 pub fn emit(paths: &[PathBuf]) {
     let mut out = std::io::stdout().lock();
@@ -361,6 +421,12 @@ pub fn emit(paths: &[PathBuf]) {
     }
     if out.flush().is_ok() {
         ACCEPTED.store(true, Ordering::Release);
+        // The caller is waiting for this process to end. Give the window a moment to
+        // close normally, then end it even if shutting down has stalled.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            std::process::exit(0);
+        });
     }
 }
 
