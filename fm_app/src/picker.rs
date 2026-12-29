@@ -169,7 +169,7 @@ impl Picker {
     ) -> Action {
         self.follow_selection(state);
         let mut action = Action::None;
-        egui::Panel::bottom(egui::Id::new("fm_picker_bar")).show(ui, |ui| {
+        egui::Panel::bottom(egui::Id::unique("fm_picker_bar")).show(ui, |ui| {
             ui.add_space(8.0);
             if self.mode != Mode::Folder {
                 ui.horizontal(|ui| {
@@ -179,14 +179,14 @@ impl Picker {
                     let width = (ui.available_width() - reserved).max(120.0);
                     let (field, _) = egui_explorer::dialogs::text_field(
                         ui,
-                        egui::Id::new("fm_picker_name"),
+                        egui::Id::unique("fm_picker_name"),
                         &mut self.name,
                         "File name",
                         false,
                         width,
                         0.0,
                     );
-                    if self.mode == PickerMode::Save && !self.focus_given {
+                    if self.mode == Mode::Save && !self.focus_given {
                         field.request_focus();
                         self.focus_given = true;
                     }

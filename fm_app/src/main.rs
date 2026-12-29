@@ -1868,7 +1868,7 @@ impl AppCore {
         let mime = dialog.mime.clone();
 
         let frame = dialogs::panel_frame().inner_margin(egui::Margin::same(12));
-        let area = egui::Area::new(egui::Id::new("open_with_flyout"))
+        let area = egui::Area::new(egui::Id::unique("open_with_flyout"))
             .order(egui::Order::Foreground)
             .fixed_pos(dialog.anchor + egui::vec2(8.0, -4.0))
             .constrain(true)
@@ -1897,7 +1897,7 @@ impl AppCore {
                     let width = ui.available_width();
                     let (edit, icon_area) = dialogs::text_field(
                         ui,
-                        egui::Id::new("open_with_search"),
+                        egui::Id::unique("open_with_search"),
                         &mut dialog.search,
                         "Search applications…",
                         false,
@@ -1918,7 +1918,7 @@ impl AppCore {
                     } else if flyout_icon_button(
                         ui,
                         egui::Rect::from_center_size(icon_center, egui::vec2(22.0, 22.0)),
-                        egui::Id::new("open_with_search_clear"),
+                        egui::Id::unique("open_with_search_clear"),
                         Icon::Close,
                         "Clear search",
                     )
@@ -1989,7 +1989,7 @@ impl AppCore {
                         let width = ui.available_width();
                         let (edit, _) = dialogs::text_field(
                             ui,
-                            egui::Id::new("open_with_command"),
+                            egui::Id::unique("open_with_command"),
                             &mut dialog.custom,
                             "Or type a command, e.g. vlc, mpv --fs",
                             false,
@@ -2121,7 +2121,7 @@ impl AppCore {
         let mut pick: Option<SharePick> = None;
         let mut icon_budget: u32 = 6;
         let frame = dialogs::panel_frame().inner_margin(egui::Margin::same(12));
-        let area = egui::Area::new(egui::Id::new("open_with_flyout"))
+        let area = egui::Area::new(egui::Id::unique("open_with_flyout"))
             .order(egui::Order::Foreground)
             .fixed_pos(dialog.anchor + egui::vec2(8.0, -4.0))
             .constrain(true)
@@ -2222,7 +2222,7 @@ impl AppCore {
                 let width = ui.available_width();
                 dialogs::text_field(
                     ui,
-                    egui::Id::new("dest_folder"),
+                    egui::Id::unique("dest_folder"),
                     &mut dialog.text,
                     "Folder path",
                     false,
@@ -2540,7 +2540,7 @@ impl AppCore {
                         let width = ui.available_width();
                         let (edit, _) = dialogs::text_field(
                             ui,
-                            egui::Id::new("extract_password_field"),
+                            egui::Id::unique("extract_password_field"),
                             password,
                             "Password",
                             true,
@@ -4032,7 +4032,7 @@ impl AppCore {
         }
         // Escape also removes text focus and closes menus, so by the end of this frame
         // nothing looks busy. Remember what was open when the frame began.
-        let busy_id = egui::Id::new(("fm_picker_busy", ctx.viewport_id()));
+        let busy_id = egui::Id::unique(("fm_picker_busy", ctx.viewport_id()));
         let was_busy = ctx.data(|d| d.get_temp::<bool>(busy_id)).unwrap_or(false);
         let mut picker_action = picker::Action::None;
         if let Some(picker) = self.picker.as_mut() {

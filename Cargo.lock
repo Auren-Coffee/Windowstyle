@@ -751,6 +751,12 @@ dependencies = [
  "fm_tiers",
  "fm_trash",
  "image",
+ "raw-window-handle",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "winit",
+ "x11rb",
 ]
 
 [[package]]
