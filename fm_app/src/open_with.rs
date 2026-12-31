@@ -728,19 +728,22 @@ impl AppEntry {
 /// Somewhere a file can be sent to on this desktop.
 #[derive(Clone)]
 pub enum ShareTarget {
-    /// An installed app that takes files: chat / mail / transfer clients and the file
-    /// manager "Send to" entries. `accepts` is true when it declares support for every
-    /// selected file type (those are listed first).
+    /// An installed app (chat / mail / transfer client or "Send to" entry) whose command
+    /// line takes files. `accepts` is true when it is expected to handle every selected
+    /// file; the others are offered separately because they may ignore the file.
     App { app: AppEntry, accepts: bool },
     /// The configured email client (handled by the host's email command).
     Email,
-    /// Bluetooth transfer tool (`blueman-sendto` / `bluetooth-sendto`).
+    /// Bluetooth transfer tool: one of [`BLUETOOTH_TOOLS`].
     Bluetooth(&'static str),
 }
 
 impl ShareTarget {
     pub fn label(&self) -> String {
         match self {
+            ShareTarget::App { app, .. } if app.id == VOLTLESS_ID => {
+                "Phone (Voltless)".to_owned()
+            }
             ShareTarget::App { app, .. } => app.name.clone(),
             ShareTarget::Email => "Email".to_owned(),
             ShareTarget::Bluetooth(_) => "Bluetooth device".to_owned(),
@@ -748,22 +751,94 @@ impl ShareTarget {
     }
 }
 
-fn sendto_dirs() -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    if let Some(h) = dirs::home_dir() {
-        v.push(h.join(".local/share/Thunar/sendto"));
+/// Voltless (<https://github.com/Auren-Coffee/Voltless>) sends to a paired Android phone.
+const VOLTLESS_ID: &str = "voltless.desktop";
+
+/// Bluetooth senders shipped by KDE (BlueDevil), Blueman and GNOME.
+const BLUETOOTH_TOOLS: [&str; 3] = ["bluedevil-sendfile", "blueman-sendto", "bluetooth-sendto"];
+
+/// The installed Bluetooth sender, preferring the one native to the running desktop.
+fn bluetooth_tool() -> Option<&'static str> {
+    let kde = std::env::var("XDG_CURRENT_DESKTOP")
+        .is_ok_and(|d| d.to_ascii_uppercase().contains("KDE"));
+    let mut tools = BLUETOOTH_TOOLS;
+    if !kde {
+        tools.rotate_left(1); // BlueDevil last outside Plasma
     }
-    v.push(PathBuf::from("/usr/share/Thunar/sendto"));
-    v
+    tools.into_iter().find(|p| program_exists(p))
 }
 
-/// Look through the installed desktop applications for ones that accept `paths`: file-transfer
-/// tools (LocalSend, Warpinator, KDE Connect ...), chat and mail clients that take files, and
-/// the file manager "Send to" entries. Browsers and remote-desktop tools are left out.
+/// Thunar "Send to" folders in every XDG data directory, user entries first.
+fn sendto_dirs() -> Vec<PathBuf> {
+    application_dirs()
+        .iter()
+        .filter_map(|d| d.parent())
+        .map(|d| d.join("Thunar/sendto"))
+        .collect()
+}
+
+/// The program an app's `Exec` line starts.
+fn exec_program(app: &AppEntry) -> Option<String> {
+    split_exec(&app.exec).into_iter().next()
+}
+
+/// Whether a `MimeType=` entry covers `mime`, including wildcards.
+fn mime_matches(declared: &str, mime: &str) -> bool {
+    match declared {
+        "*/*" | "all/all" | "application/octet-stream" => true,
+        "all/allfiles" => mime != "inode/directory",
+        // Every text type is a subclass of plain text.
+        "text/plain" => mime.starts_with("text/"),
+        _ => match declared.strip_suffix("/*") {
+            Some(top) => mime.split_once('/').is_some_and(|(t, _)| t == top),
+            None => declared.eq_ignore_ascii_case(mime),
+        },
+    }
+}
+
+fn accepts_all(app: &AppEntry, mimes: &[String]) -> bool {
+    mimes
+        .iter()
+        .all(|mime| app.mimes.iter().any(|d| mime_matches(d, mime)))
+}
+
+/// `None` when `app` is not a way of sharing files; otherwise whether it is expected to
+/// handle all of `mimes`.
+fn share_compatibility(app: &AppEntry, mimes: &[String]) -> Option<bool> {
+    let has = |c: &str| app.categories.iter().any(|x| x == c);
+    let transfer = has("FileTransfer");
+    let chatty = ["Network", "Email", "InstantMessaging", "Chat", "P2P"]
+        .into_iter()
+        .any(has);
+    // Torrent clients are tagged FileTransfer / P2P but do not send a file to anyone.
+    let torrent = app
+        .mimes
+        .iter()
+        .any(|m| m == "application/x-bittorrent" || m == "x-scheme-handler/magnet");
+    if !(transfer || chatty)
+        || torrent
+        || has("WebBrowser")
+        || has("RemoteAccess")
+        || has("Dialup")
+        // Without a file field code the app would open without the file.
+        || !app.takes_files()
+    {
+        return None;
+    }
+    // Transfer tools often list no file types at all because they send anything.
+    let any_file = transfer && app.mimes.iter().all(|m| m.starts_with("x-scheme-handler/"));
+    Some(any_file || accepts_all(app, mimes))
+}
+
+/// Ways to share `paths`, in display order: compatible apps and "Send to" entries, email,
+/// Bluetooth, then other chat / transfer apps that may not attach these file types.
 pub fn share_targets(paths: &[PathBuf]) -> Vec<ShareTarget> {
     let mimes: Vec<String> = paths.iter().map(|p| mime_for(p)).collect();
-    let mut out: Vec<ShareTarget> = Vec::new();
+    let bluetooth = bluetooth_tool();
+    let mut compatible: Vec<ShareTarget> = Vec::new();
+    let mut others: Vec<ShareTarget> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
 
     for dir in sendto_dirs() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
@@ -776,42 +851,83 @@ pub fn share_targets(paths: &[PathBuf]) -> Vec<ShareTarget> {
             let Some(file) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
+            if !seen_files.insert(file.clone()) {
+                continue; // overridden by a higher priority directory
+            }
             if let Ok(text) = fs::read_to_string(&path)
                 && let Some(app) = parse_desktop(&text, &format!("sendto:{file}"))
+                && let Some(program) = exec_program(&app)
+                && program_exists(&program)
+                // Bluetooth has its own row below.
+                && !(bluetooth.is_some()
+                    && BLUETOOTH_TOOLS.iter().any(|t| Path::new(&program).ends_with(t)))
+                && (app.mimes.is_empty() || accepts_all(&app, &mimes))
                 && seen.insert(app.name.to_lowercase())
             {
-                out.push(ShareTarget::App { app, accepts: true });
+                compatible.push(ShareTarget::App { app, accepts: true });
             }
         }
     }
 
     for app in all_apps() {
-        let has = |c: &str| app.categories.iter().any(|x| x == c);
-        let chatty = has("Network") || has("Email") || has("InstantMessaging") || has("Chat") || has("P2P");
-        let candidate = has("FileTransfer") || (chatty && app.takes_files());
-        if !candidate || has("WebBrowser") || has("RemoteAccess") || has("Dialup") {
+        let Some(accepts) = share_compatibility(&app, &mimes) else {
+            continue;
+        };
+        if !exec_program(&app).is_some_and(|p| program_exists(&p))
+            || !seen.insert(app.name.to_lowercase())
+        {
             continue;
         }
-        if !seen.insert(app.name.to_lowercase()) {
+        let list = if accepts { &mut compatible } else { &mut others };
+        list.push(ShareTarget::App { app, accepts });
+    }
+
+    // The paired phone goes first (stable sort keeps the rest in order).
+    compatible.sort_by_key(|t| !matches!(t, ShareTarget::App { app, .. } if app.id == VOLTLESS_ID));
+    compatible.push(ShareTarget::Email);
+    if let Some(prog) = bluetooth {
+        compatible.push(ShareTarget::Bluetooth(prog));
+    }
+    compatible.append(&mut others);
+    compatible
+}
+
+/// Whether every path is still a regular file that can be read.
+pub fn all_readable(paths: &[PathBuf]) -> bool {
+    // `is_file` first: opening a FIFO would block.
+    paths.iter().all(|p| p.is_file() && fs::File::open(p).is_ok())
+}
+
+/// Arguments for the user's email command (program name excluded). A separate attach flag
+/// is repeated, so `--attach {file}` attaches every file and not only the first.
+pub fn email_args<'a>(parts: impl Iterator<Item = &'a str>, files: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    let mut used_placeholder = false;
+    for part in parts {
+        if !part.contains("{file}") {
+            args.push(part.to_owned());
             continue;
         }
-        let accepts = app.mimes.iter().any(|m| m == "*/*")
-            || mimes.iter().all(|mm| app.mimes.iter().any(|m| m == mm));
-        out.push(ShareTarget::App { app, accepts });
+        used_placeholder = true;
+        let flag = args
+            .last()
+            .filter(|a| part == "{file}" && (*a == "-a" || (a.starts_with('-') && a.ends_with("attach"))))
+            .cloned();
+        for (i, file) in files.iter().enumerate() {
+            if i > 0 && let Some(flag) = &flag {
+                args.push(flag.clone());
+            }
+            args.push(part.replace("{file}", file));
+        }
+        // No files: do not leave a flag without its value.
+        if files.is_empty() && flag.is_some() {
+            args.pop();
+        }
     }
-    // Apps that declare the file types first (stable: keeps "Send to" entries and name order).
-    out.sort_by_key(|t| match t {
-        ShareTarget::App { accepts, .. } => u8::from(!*accepts),
-        _ => 2,
-    });
-    out.push(ShareTarget::Email);
-    if let Some(prog) = ["blueman-sendto", "bluetooth-sendto"]
-        .into_iter()
-        .find(|p| program_exists(p))
-    {
-        out.push(ShareTarget::Bluetooth(prog));
+    if !used_placeholder {
+        args.extend_from_slice(files);
     }
-    out
+    args
 }
 
 /// Reachable KDE Connect devices as `(id, name)`. Empty when KDE Connect is not installed.
@@ -839,11 +955,12 @@ pub fn kde_connect_devices() -> Vec<(String, String)> {
 
 /// Send every file to a KDE Connect device.
 pub fn share_to_device(id: &str, paths: &[PathBuf]) -> bool {
-    paths.iter().all(|p| {
+    // `fold`, not `all`: one failure must not stop the remaining files being tried.
+    paths.iter().fold(true, |ok, p| {
         let dir = p.parent().unwrap_or_else(|| Path::new("."));
         let mut cmd = Proc::new("kdeconnect-cli");
         cmd.args(["-d", id, "--share"]).arg(p);
-        spawn_detached(cmd, dir)
+        spawn_detached(cmd, dir) && ok
     })
 }
 
@@ -851,16 +968,70 @@ pub fn share_to_device(id: &str, paths: &[PathBuf]) -> bool {
 /// routes through its own email command).
 pub fn share_launch(target: &ShareTarget, paths: &[PathBuf]) -> bool {
     match target {
-        ShareTarget::App { app, .. } => launch(app, paths),
+        ShareTarget::App { app, .. } => {
+            let has = |codes: [&str; 2]| codes.iter().any(|c| app.exec.contains(c));
+            if paths.len() > 1 && has(["%f", "%u"]) && !has(["%F", "%U"]) {
+                // A single-file app: start it once per file so none is dropped.
+                paths
+                    .iter()
+                    .fold(true, |ok, p| launch(app, std::slice::from_ref(p)) && ok)
+            } else {
+                launch(app, paths)
+            }
+        }
         ShareTarget::Bluetooth(prog) => {
             let dir = paths
                 .first()
                 .and_then(|p| p.parent())
                 .unwrap_or_else(|| Path::new("."));
             let mut cmd = Proc::new(prog);
-            cmd.args(paths);
+            if *prog == "bluedevil-sendfile" {
+                for path in paths {
+                    cmd.arg("-f").arg(path);
+                }
+            } else {
+                cmd.args(paths);
+            }
             spawn_detached(cmd, dir)
         }
         ShareTarget::Email => false,
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    fn app(extra: &str) -> AppEntry {
+        let text = format!("[Desktop Entry]\nType=Application\nName=T\n{extra}\n");
+        parse_desktop(&text, "t.desktop").expect("valid entry")
+    }
+
+    #[test]
+    fn mime_wildcards() {
+        assert!(mime_matches("image/*", "image/png"));
+        assert!(mime_matches("text/plain", "text/markdown"));
+        assert!(!mime_matches("image/*", "video/mp4"));
+    }
+
+    #[test]
+    fn compatibility() {
+        let png = vec!["image/png".to_owned()];
+        let send = app("Exec=send %F\nCategories=FileTransfer;");
+        assert_eq!(share_compatibility(&send, &png), Some(true));
+        let chat = app("Exec=chat %u\nCategories=Network;\nMimeType=x-scheme-handler/tg;");
+        assert_eq!(share_compatibility(&chat, &png), Some(false));
+        let torrent =
+            app("Exec=bt %U\nCategories=FileTransfer;\nMimeType=application/x-bittorrent;");
+        assert_eq!(share_compatibility(&torrent, &png), None);
+        let no_files = app("Exec=send\nCategories=FileTransfer;");
+        assert_eq!(share_compatibility(&no_files, &png), None);
+    }
+
+    #[test]
+    fn every_file_is_attached() {
+        let files = vec!["/a".to_owned(), "/b".to_owned()];
+        let args = email_args("--utf8 --attach {file}".split_whitespace(), &files);
+        assert_eq!(args, ["--utf8", "--attach", "/a", "--attach", "/b"]);
     }
 }

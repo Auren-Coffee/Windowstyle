@@ -2148,7 +2148,19 @@ impl AppCore {
                         .max_height(300.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
+                            let mut other_heading = false;
                             for (i, target) in share.targets.iter().enumerate() {
+                                if !other_heading
+                                    && matches!(target, open_with::ShareTarget::App { accepts: false, .. })
+                                {
+                                    other_heading = true;
+                                    flyout_divider(ui);
+                                    ui.label(
+                                        egui::RichText::new("Other apps (may not attach the file)")
+                                            .small()
+                                            .color(colors::text_secondary()),
+                                    );
+                                }
                                 let tex = match target {
                                     open_with::ShareTarget::App { app, .. } => {
                                         open_with::icon_texture(ctx, app, &mut icon_budget)
@@ -2160,11 +2172,15 @@ impl AppCore {
                                 }
                             }
                         });
-                    if share.devices.is_empty() && share.devices_rx.is_none() && share.targets.len() <= 2 {
+                    if share.devices.is_empty() && share.devices_rx.is_none()
+                        && !share.targets.iter().any(|t| {
+                            matches!(t, open_with::ShareTarget::App { accepts: true, .. })
+                        })
+                    {
                         flyout_divider(ui);
                         ui.label(
                             egui::RichText::new(
-                                "No sharing apps found. Install KDE Connect, LocalSend or Warpinator to send files to other devices.",
+                                "No compatible sharing app found. Install KDE Connect or LocalSend to send files to other devices, or a Bluetooth tool (Blueman, BlueDevil, GNOME Bluetooth).",
                             )
                             .small()
                             .color(colors::text_secondary()),
@@ -2184,6 +2200,11 @@ impl AppCore {
             return;
         };
         let paths = dialog.paths.clone();
+        if !open_with::all_readable(&paths) {
+            self.open_with_dialog = None;
+            self.status = "Can't share: a file was moved, deleted or is not readable.".into();
+            return;
+        }
         let (label, ok, email) = match pick {
             SharePick::Device(i) => {
                 let (id, name) = share.devices[i].clone();
@@ -3693,6 +3714,9 @@ impl AppCore {
                         "Select one or more files to share (folders can't be sent directly).".into();
                     return;
                 }
+                if targets.iter().any(|p| p.is_dir()) {
+                    self.status = "Folders were left out: only files can be shared.".into();
+                }
                 // Device discovery talks to D-Bus: do it off the UI thread.
                 let (tx, rx) = mpsc::channel();
                 let repaint = ctx.clone();
@@ -3792,26 +3816,14 @@ impl AppCore {
                     .filter(|p| p.is_file())
                     .map(|p| p.display().to_string())
                     .collect();
-                let mut args: Vec<String> = Vec::new();
-                let mut used_placeholder = false;
-                for part in parts {
-                    if part.contains("{file}") {
-                        used_placeholder = true;
-                        for file in &files {
-                            args.push(part.replace("{file}", file));
-                        }
-                    } else {
-                        args.push(part.to_string());
-                    }
-                }
-                if !used_placeholder {
-                    args.extend(files);
-                }
+                let args = open_with::email_args(parts, &files);
                 let mut mail = Proc::new(program);
                 mail.args(&args);
                 let dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
                 // Detached: the mail client is its own window and must outlive this process.
-                open_with::spawn_detached(mail, &dir);
+                if !open_with::spawn_detached(mail, &dir) {
+                    self.status = format!("Couldn't start the email command '{program}'.");
+                }
             }
             Command::Undo => {
                 if let Some(action) = self.undo_stack.pop() {

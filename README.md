@@ -131,6 +131,8 @@ The contextual ribbon exposes commands based on the selected item type:
 - **Applications and executable files:** the Manage tab exposes **Run as administrator** alongside executable-specific actions.
 - **Pictures:** the Manage tab exposes **Rotate left**, **Rotate right**, **Slide show** and **Set as background**.
 - **Share tab:** includes **Share**, **E-mail**, **Zip**, **Print** and **Permissions** commands.
+- **Voltless:** with [Voltless](https://github.com/Auren-Coffee/Voltless) installed (a version that supports `--send`), **Phone (Voltless)** appears first in the Share menu and sends the selected files to your paired Android phone.
+- **Share:** lists installed apps that accept the selected file types, Thunar "Send to" entries, KDE Connect devices, email and Bluetooth (BlueDevil, Blueman or GNOME Bluetooth). Other chat apps are listed separately because they may not attach the file.
 
 These commands are shown only where the selected item type or current context supports them. See **Work in Progress** for commands that are not yet functional in the current host.
 
